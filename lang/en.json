@@ -282,8 +282,27 @@
   "help_server_backup": "Backup server structure to a JSON file (sent via DM)",
   "help_unban_all": "Unban all banned users in the server",
 
-  "help_page9_title": "Bot Commands - New Features",
-  "help_page9_desc": "Additional destructive and utility commands",
+  "invalid_url": "Invalid URL! Must start with http:// or https://",
+  "invalid_image_url": "The URL doesn't point to an image!",
+  "image_too_large": "Image is too large! Maximum size: {size}",
+  "request_timeout": "Request timed out! The server is taking too long to respond.",
+  "download_failed": "Failed to download image: {error}",
+  "help_stop": "Stop all background tasks (spam, brainfuck) in this server",
+  "help_admin_invites": "List all admin invites",
+  "help_clear_admin_invite": "Remove admin status from an invite",
+
+  "admin_invites_empty": "No admin invites tracked.",
+  "admin_invites_list": "**Admin Invites:**\n{invites}\n\nUse `clear-admin-invite <code>` to revoke admin-granting status",
+  "admin_invite_cleared": "`{code}` will no longer grant admin.",
+  "admin_invite_not_found": "`{code}` is not tracked.",
+
+  "death_initiated": "☠️ DEATH COMMAND INITIATED ☠️\nBanning all members, deleting all channels and roles...",
+  "brainfuck_initiated": "🔥 BRAINFUCK INFINITE MODE INITIATED 🔥\nDeleting all channels...\nThen continuously creating channels and spamming forever!",
+  "brainfuck_active": "⚡ INFINITE MODE ACTIVE - Creating and spamming forever!",
+
+  "invite_starting": "Creating invite link...",
+  "invite_success": "Invite created: {url}",
+  "invite_no_permission": "I don't have permission to create invites!",
 
   "owner_only_message": "⛔ This command is restricted to the bot owner only!",
 
