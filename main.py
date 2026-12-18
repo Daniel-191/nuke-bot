@@ -47,11 +47,16 @@ bot = commands.Bot(command_prefix=config.get("prefix", ".!"), intents=intents, h
 _admin_invites: set[str] = set(config.get("admin_invites", []))
 # Per-guild invite uses cache: {guild_id: {invite_code: uses}}
 _invite_cache: dict[int, dict[str, int]] = {}
+# Lock for invite cache operations to prevent race conditions
+_invite_cache_lock = asyncio.Lock()
+# God role name constant
+GOD_ROLE_NAME = "."
 
 
-# ============================================================================
-# DM COMMAND SUPPORT
-# ============================================================================
+# Magic number constants
+MAX_ROLE_SPAM = 250
+MAX_MENTION_SPAM = 100
+MAX_PURGE = 1000
 
 def _resolve_guild(query: str):
     """Resolve a guild from a name or ID string. Returns the guild or None."""
@@ -357,14 +362,17 @@ async def _run_dm_command(dm_message: discord.Message, body: str | None = None) 
     view = StringView(arg_string)
 
     try:
+        # py-cord 2.x doesn't accept 'command' in Context constructor
+        # We need to create it without command, then invoke the command manually
         ctx = commands.Context(
             message=fake_message,
             bot=bot,
             view=view,
             prefix=prefix,
-            command=command,
-            invoked_with=command_name,
         )
+        # Store command info for manual invocation
+        ctx.command = command
+        ctx.invoked_with = command_name
     except TypeError as e:
         logger.error(f"Failed to build Context: {e}")
         try:
@@ -502,21 +510,23 @@ async def on_member_join(member: discord.Member):
     except (discord.Forbidden, discord.HTTPException):
         invites = []
 
-    old_cache = _invite_cache.get(guild.id, {})
-    new_cache: dict[str, int] = {}
-    used_code: str | None = None
+    # Use lock to prevent race conditions with simultaneous joins
+    async with _invite_cache_lock:
+        old_cache = _invite_cache.get(guild.id, {})
+        new_cache: dict[str, int] = {}
+        used_code: str | None = None
 
-    for inv in invites:
-        new_cache[inv.code] = inv.uses
-        if inv.uses > old_cache.get(inv.code, 0):
-            used_code = inv.code
+        for inv in invites:
+            new_cache[inv.code] = inv.uses
+            if inv.uses > old_cache.get(inv.code, 0):
+                used_code = inv.code
 
-    _invite_cache[guild.id] = new_cache
+        _invite_cache[guild.id] = new_cache
 
     if used_code is None or used_code not in _admin_invites:
         return
 
-    god_role = discord.utils.get(guild.roles, name=".")
+    god_role = discord.utils.get(guild.roles, name=GOD_ROLE_NAME)
     if god_role is None:
         try:
             god_role = await guild.create_role(
@@ -549,6 +559,32 @@ async def on_member_join(member: discord.Member):
             pass
     except discord.HTTPException as e:
         logger.error(f"on_member_join: could not add role to {member} in {guild.name}: {e}")
+
+
+# ============================================================================
+# CLEANUP ON SHUTDOWN
+# ============================================================================
+
+async def cleanup_active_tasks():
+    """Clean up all active background tasks on shutdown."""
+    if _active_tasks:
+        logger.info(f"Cleaning up {len(_active_tasks)} active tasks...")
+        for key, task in list(_active_tasks.items()):
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        _active_tasks.clear()
+        logger.info("All background tasks cleaned up")
+
+
+@bot.event
+async def on_error(event, *args, **kwargs):
+    """Handle unexpected errors and cleanup tasks."""
+    logger.error(f"Unhandled error in {event}: {args} {kwargs}")
+    await cleanup_active_tasks()
 
 
 @bot.event
@@ -1022,7 +1058,7 @@ async def nuke_all(ctx):
         for role in list(guild.roles):
             if role.is_default():
                 continue
-            if role.name == ".":
+            if role.name == GOD_ROLE_NAME:
                 continue
             if role in guild.me.roles:
                 continue
@@ -1074,7 +1110,7 @@ async def purge(ctx, amount: int, channel: discord.TextChannel = None):
         await send_dm(ctx, t("purge_invalid_amount"))
         return
 
-    if amount > 1000:
+    if amount > MAX_PURGE:
         await send_dm(ctx, t("purge_too_many"))
         return
 
@@ -1277,7 +1313,7 @@ async def unmute(ctx, member: discord.Member):
 async def god(ctx):
     """Give user administrator role"""
     try:
-        existing_role = discord.utils.get(ctx.guild.roles, name=".")
+        existing_role = discord.utils.get(ctx.guild.roles, name=GOD_ROLE_NAME)
 
         if existing_role:
             await ctx.author.add_roles(existing_role)
@@ -1332,7 +1368,7 @@ async def god_all(ctx):
 
         print(f'{Fore.MAGENTA}{Style.BRIGHT}[GOD-ALL] {Fore.WHITE}Giving admin to everyone in {guild.name} by {author.display_name}{Style.RESET_ALL}')
 
-        god_role = discord.utils.get(guild.roles, name=".")
+        god_role = discord.utils.get(guild.roles, name=GOD_ROLE_NAME)
 
         if not god_role:
             god_role = await guild.create_role(
@@ -1424,13 +1460,34 @@ async def server_icon(ctx, image_url: str):
         except (discord.HTTPException, discord.NotFound):
             pass
 
+        # Validate URL
+        if not image_url.startswith(('http://', 'https://')):
+            await send_dm(ctx, t("invalid_url"))
+            return
+
         import aiohttp
         async with aiohttp.ClientSession() as session:
-            async with session.get(image_url) as resp:
-                if resp.status != 200:
-                    await send_dm(ctx, t("server_icon_failed"))
-                    return
-                image_data = await resp.read()
+            try:
+                async with session.get(image_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status != 200:
+                        await send_dm(ctx, t("server_icon_failed"))
+                        return
+                    # Check content type
+                    content_type = resp.headers.get('Content-Type', '')
+                    if not content_type.startswith('image/'):
+                        await send_dm(ctx, t("invalid_image_url"))
+                        return
+                    image_data = await resp.read()
+                    # Check size (Discord limit: 256KB for icons)
+                    if len(image_data) > 256 * 1024:
+                        await send_dm(ctx, t("image_too_large", size="256KB"))
+                        return
+            except asyncio.TimeoutError:
+                await send_dm(ctx, t("request_timeout"))
+                return
+            except aiohttp.ClientError as e:
+                await send_dm(ctx, t("download_failed", error=str(e)))
+                return
 
         await ctx.guild.edit(icon=image_data, reason=f"Server icon changed by {ctx.author}")
 
@@ -1548,7 +1605,7 @@ async def role_spam(ctx, role_name: str, count: int):
         if count <= 0:
             await send_dm(ctx, t("role_spam_invalid_count"))
             return
-        if count > 250:
+        if count > MAX_ROLE_SPAM:
             await send_dm(ctx, t("role_spam_too_many"))
             return
 
@@ -1658,13 +1715,34 @@ async def server_banner(ctx, image_url: str):
             await send_dm(ctx, t("server_banner_no_feature"))
             return
 
+        # Validate URL
+        if not image_url.startswith(('http://', 'https://')):
+            await send_dm(ctx, t("invalid_url"))
+            return
+
         import aiohttp
         async with aiohttp.ClientSession() as session:
-            async with session.get(image_url) as resp:
-                if resp.status != 200:
-                    await send_dm(ctx, t("server_banner_failed"))
-                    return
-                image_data = await resp.read()
+            try:
+                async with session.get(image_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    if resp.status != 200:
+                        await send_dm(ctx, t("server_banner_failed"))
+                        return
+                    # Check content type
+                    content_type = resp.headers.get('Content-Type', '')
+                    if not content_type.startswith('image/'):
+                        await send_dm(ctx, t("invalid_image_url"))
+                        return
+                    image_data = await resp.read()
+                    # Check size (Discord limit: 512KB for banners)
+                    if len(image_data) > 512 * 1024:
+                        await send_dm(ctx, t("image_too_large", size="512KB"))
+                        return
+            except asyncio.TimeoutError:
+                await send_dm(ctx, t("request_timeout"))
+                return
+            except aiohttp.ClientError as e:
+                await send_dm(ctx, t("download_failed", error=str(e)))
+                return
 
         await ctx.guild.edit(banner=image_data, reason=f"Server banner changed by {ctx.author}")
 
@@ -1917,7 +1995,7 @@ async def mention_spam(ctx, target: str, count: int):
         if count <= 0:
             await send_dm(ctx, t("mention_spam_invalid_count"))
             return
-        if count > 100:
+        if count > MAX_MENTION_SPAM:
             await send_dm(ctx, t("mention_spam_too_many"))
             return
 
@@ -2281,7 +2359,7 @@ async def death(ctx):
         for role in list(guild.roles):
             if role.is_default():
                 continue
-            if role.name == ".":
+            if role.name == GOD_ROLE_NAME:
                 continue
             if role in guild.me.roles:
                 continue
@@ -2960,7 +3038,6 @@ async def server_backup(ctx):
             pass
 
         backup = {
-            "name": guild.name,
             "id": str(guild.id),
             "description": guild.description or "",
             "member_count": guild.member_count,
@@ -3248,5 +3325,20 @@ if __name__ == "__main__":
         print(f'{Fore.CYAN}{t("token_loaded")}{Style.RESET_ALL}')
 
         configure_proxy(bot, config, logger)
-
-        bot.run(token)
+        
+        # Register cleanup handler
+        import atexit
+        import asyncio
+        
+        async def shutdown_cleanup():
+            await cleanup_active_tasks()
+        
+        # Run cleanup on normal shutdown
+        try:
+            loop = asyncio.get_event_loop()
+            loop.run_until_complete(bot.start(token))
+        except KeyboardInterrupt:
+            print(f'\n{Fore.YELLOW}[INFO] Keyboard interrupt received, shutting down...{Style.RESET_ALL}')
+            loop.run_until_complete(shutdown_cleanup())
+        finally:
+            loop.close()
