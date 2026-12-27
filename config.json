@@ -1,7 +1,8 @@
 {
-  "token": "BOT_TOKEN",
+  "token": "VhuyS1fDOovGZYvKC5UTf7X7welNspyzdgtvAUSxs7Mi8ffYazGS5qMM5VF0p4ytvP-y",
   "prefix": ".!",
-  "owner_id": "YOUR_USER_ID_HERE",
+  "owner_id": "1534026495528538216",
   "whitelist": [],
-  "language": "en"
+  "language": "en",
+  "proxies": false
 }
